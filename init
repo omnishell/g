@@ -1242,7 +1242,7 @@ EOF
             else
                 local types=()
                 for t in $(_g_get_types); do types+=("${t}:"); done
-                COMPREPLY=( $(compgen -W "${types[*]} -a --all -c --context" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "${types[*]} --all --context" -- "${cur}") )
                 [[ ${#COMPREPLY[@]} -eq 1 && "${COMPREPLY[0]}" == *: ]] && compopt -o nospace 2>/dev/null
                 return 0
             fi
@@ -1274,12 +1274,12 @@ EOF
                 else
                     local types=()
                     for t in $(_g_get_types); do types+=("${t}:"); done
-                    COMPREPLY=( $(compgen -W "${types[*]} -a --all -c --context" -- "${cur}") )
+                    COMPREPLY=( $(compgen -W "${types[*]} --all --context" -- "${cur}") )
                     [[ ${#COMPREPLY[@]} -eq 1 && "${COMPREPLY[0]}" == *: ]] && compopt -o nospace 2>/dev/null
                     return 0
                 fi
             elif [[ "$subcmd" == "amend" ]]; then
-                COMPREPLY=( $(compgen -W "--no-edit -m --message" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "--no-edit --message" -- "${cur}") )
                 return 0
             fi
             return 0
@@ -1308,16 +1308,16 @@ EOF
                         existing_branches=$(git branch --format="%(refname:short)" 2>/dev/null)
                         COMPREPLY=( $(compgen -W "${conflict_subcommands} ${existing_branches}" -- "${cur}") )
                         ;;
-                    sync) COMPREPLY=( $(compgen -W "-p --push" -- "${cur}") ) ;;
+                    sync) COMPREPLY=( $(compgen -W "--push" -- "${cur}") ) ;;
                     .)
                         local unstaged_files
                         unstaged_files=$(_g_unstaged_files_relative)
-                        COMPREPLY=( $(compgen -W "-a --all -p --patch ${unstaged_files}" -- "${cur}") )
+                        COMPREPLY=( $(compgen -W "--all --patch ${unstaged_files}" -- "${cur}") )
                         ;;
                     ..)
                         local staged_files
                         staged_files=$(_g_staged_files_relative)
-                        COMPREPLY=( $(compgen -W "-a --all ${staged_files}" -- "${cur}") )
+                        COMPREPLY=( $(compgen -W "--all ${staged_files}" -- "${cur}") )
                         ;;
                 esac
                 ;;
@@ -1353,7 +1353,7 @@ EOF
                             use|show|rm)
                                 local drafts
                                 drafts=$(git stash list 2>/dev/null | cut -d: -f1)
-                                COMPREPLY=( $(compgen -W "-k --keep -a --all ${drafts}" -- "${cur}") )
+                                COMPREPLY=( $(compgen -W "--keep --all ${drafts}" -- "${cur}") )
                                 ;;
                         esac
                         ;;
@@ -1436,7 +1436,7 @@ EOF
                             COMPREPLY=( $(compgen -W "${hashes}" -- "${cur}") )
                             ;;
                         apply)
-                            COMPREPLY=( $(compgen -W "-d --delete" -- "${cur}") )
+                            COMPREPLY=( $(compgen -W "--delete" -- "${cur}") )
                             ;;
                     esac
                 elif [[ "${COMP_WORDS[1]}" == "tag" && "${COMP_WORDS[2]}" == "edit" ]]; then
