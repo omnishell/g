@@ -1,5 +1,4 @@
 #! /bin/bash
-
 _G_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 __g__() {
@@ -9,204 +8,377 @@ __g__() {
         cat <<'EOF' >&2
 Usage: g <command> [options]
 
-Top-level commands:
-  .             Stage files in current directory (or show status if empty)
-  ..            Unstage files
-  ,             Checkout or create branch
-  send          Push variations up to origin
-  stage        Manage present stages (info, ls, add, rm, undo, clean)
-  history       Manage past history (session, join, rename, rm)
-  commit        Manage snapshots (new, ls, diff, type, context)
-  branch        Manage branches (new, ls, rm, send, rename, rebase, ff, merge, sync)
-  tag           Manage tags (new, ls, rm, send, edit)
-  conflict      Manage conflicts (ls, resolve, diff)
-  remote        Manage remotes (new, ls, rm, update)
+Quick Shortcuts:
+  . [files|-a|-p]   Stage files (or show compact status if no args)
+  .. [files|-a]     Unstage files (interactive fzf picker if no args)
+  , [branch]        Switch/create branch (interactive fzf picker if no args)
+  : [msg]           Quick conventional commit (alias for 'g commit new')
+  info              Show latest commit and short status
+  sync [-p|--push]  Fetch, pull (--rebase --autostash), and optionally push
+  send [ref]        Push current branch (or ref) to origin with upstream tracking
+
+Core Commands:
+  stage             Manage working tree & index (info, ls, add, patch, rm, undo, clean)
+  commit            Manage commits (new, amend, ls, show, diff, type, context)
+  draft             Manage work-in-progress drafts (new, save, use, ls, show, rm)
+  history           Rewrite history safely (session, fixup, join, rename, rm, undo, restore)
+  branch            Manage branches (new, ls, rm, clean, send, rename, rebase, ff, merge, sync)
+  tag               Manage SemVer & custom tags (new, ls, rm, send, edit)
+  conflict          Detect & resolve merge conflicts (ls, resolve, diff, continue, abort, <branch>)
+  remote            Manage remotes (new, ls, rm, update)
+  git               Pass arguments directly to raw git
 EOF
     }
 
     g() {
-        if ! command -v "fzf" > /dev/null 2>&1; then
-            echo "error: missing fzf." >&2
-            return 1
-        fi
-
         local cmd="${1:-}"
-
         case "$cmd" in
             -h|--help|"") __g__.__help__ ;;
-            .) 
+            .)
                 shift
                 if [[ $# -eq 0 ]]; then
-                    git log -1 --oneline
-                    git status
+                    git log -1 --oneline 2>/dev/null || true
+                    git status -sb
                     return 0
                 fi
-                [[ "$1" == "-a" || "$1" == "--all" ]] && { git add -A; return 0; }
-                git add "${@:-.}" 
-                ;;
-            ..) 
-                shift
-                [[ "$1" == "-a" || "$1" == "--all" ]] && { git reset HEAD -- .; return 0; }
-                set -- "rm" "$@"
-                local stage_cmd="$1"
-                shift || true
-                case "$stage_cmd" in
-                    rm)
-                        if [[ "$#" -eq 0 ]]; then
-                            local repo_root current_dir staged
-                            repo_root=$(git rev-parse --show-toplevel)
-                            current_dir=$(pwd)
-                            staged=$(git diff --cached --name-only | fzf --multi --prompt="Unstage file: " --height=30%)
-                            if [[ -n "$staged" ]]; then
-                                readarray -t files_to_unstage <<< "$staged"
-                                local files_for_reset=() file
-                                for file in "${files_to_unstage[@]}"; do
-                                    local abs_from_root="$repo_root/$file"
-                                    local rel_from_cwd
-                                    if command -v realpath >/dev/null 2>&1; then
-                                        rel_from_cwd=$(realpath --relative-to="$current_dir" "$abs_from_root" 2>/dev/null || echo "$file")
-                                    else
-                                        rel_from_cwd="$file"
-                                    fi
-                                    [[ -e "$rel_from_cwd" ]] && files_for_reset+=("$rel_from_cwd") || files_for_reset+=("$file")
-                                done
-                                [[ "${#files_for_reset[@]}" -eq 0 ]] && return 1
-                                if git reset HEAD -- "${files_for_reset[@]}" > /dev/null; then
-                                    for f in "${files_to_unstage[@]}"; do echo "- $f"; done
-                                fi
-                            fi
-                        else
-                            if git reset HEAD -- "$@" > /dev/null; then
-                                for f in "$@"; do echo "- $f"; done
-                            fi
-                        fi
-                        ;;
+                case "$1" in
+                    -a|--all) git add -A ;;
+                    -p|--patch) shift; git add -p "$@" ;;
+                    *) git add "$@" ;;
                 esac
                 ;;
-            ,) 
+            ..)
                 shift
-                [[ -z "$1" ]] && { git branch; return 0; }
-                git show-ref --verify --quiet "refs/heads/$1" && git checkout "$1" || git checkout -b "$1" 
+                if [[ "${1:-}" == "-a" || "${1:-}" == "--all" ]]; then
+                    git reset HEAD -- .
+                    return 0
+                fi
+                _g_unstage_files "$@"
                 ;;
-            info) 
-                git log -1 --oneline
-                git status 
+            ,)
+                shift
+                if [[ -z "${1:-}" ]]; then
+                    _g_require_fzf || { git branch -a; return 0; }
+                    local selected target
+                    selected=$(git branch -a --color=always --format="%(refname:short)" | grep -v '/HEAD$' | fzf --ansi --prompt="Switch branch: " --height=40% --layout=reverse --border --preview="git log --oneline --graph --decorate --color=always -n 15 {}")
+                    [[ -z "$selected" ]] && return 0
+                    if git show-ref --verify --quiet "refs/heads/$selected"; then
+                        git checkout "$selected"
+                    elif git show-ref --verify --quiet "refs/remotes/$selected"; then
+                        target="${selected#*/}"
+                        git checkout -b "$target" --track "$selected" 2>/dev/null || git checkout "$target"
+                    else
+                        git checkout "$selected"
+                    fi
+                    return $?
+                fi
+                git show-ref --verify --quiet "refs/heads/$1" && git checkout "$1" || git checkout -b "$1"
+                ;;
+            :)
+                shift
+                g commit new "$@"
+                ;;
+            info)
+                git log -1 --oneline 2>/dev/null || true
+                git status -sb
+                ;;
+            sync)
+                shift
+                local do_push=0
+                while [[ $# -gt 0 ]]; do
+                    case "$1" in -p|--push) do_push=1 ;; esac
+                    shift
+                done
+                git fetch --all --prune || return 1
+                git pull --rebase --autostash || return 1
+                if (( do_push )); then
+                    git push -u origin HEAD
+                fi
                 ;;
             send)
                 shift
-                git push origin "${1:-HEAD}"
+                git push -u origin "${1:-HEAD}" "${@:2}"
                 ;;
-            git) 
-                shift; git "$@" 
+            git)
+                shift; git "$@"
                 ;;
-            stage) 
+            stage)
                 shift
-                local sub="$1"
+                local sub="${1:-}"
                 shift || true
                 case "$sub" in
-                    -h|--help|"") echo "Usage: g stage {info|ls|add|rm|undo|clean}" >&2; return 0 ;;
-                    info) git log -1 --oneline; git status ;;
+                    -h|--help|"") echo "Usage: g stage {info|ls|add|patch|rm|undo|clean}" >&2; return 0 ;;
+                    info) git log -1 --oneline 2>/dev/null || true; git status -sb ;;
                     ls|list) git diff --cached --name-only ;;
                     add)
-                        local files="" selected
-                        while read -r st f; do [[ "$st" =~ ^[MARCU?] ]] && files+="$f"$'\n'; done < <(git status --porcelain 2>/dev/null)
-                        selected=$(printf '%s' "$files" | fzf --multi --prompt="Add file to stage: " --height=30%)
-                        [[ -n "$selected" ]] && git add $selected
+                        if [[ $# -gt 0 ]]; then
+                            git add "$@"
+                            return $?
+                        fi
+                        _g_require_fzf || return 1
+                        local selected files_to_add=()
+                        selected=$(_g_unstaged_files_relative | fzf --multi --prompt="Add file(s) to stage: " --height=40% --layout=reverse --border --preview="git diff --color=always -- {} 2>/dev/null || bat --color=always {} 2>/dev/null || cat {}")
+                        [[ -z "$selected" ]] && return 0
+                        readarray -t files_to_add <<< "$selected"
+                        git add -- "${files_to_add[@]}"
+                        for f in "${files_to_add[@]}"; do echo "+ $f"; done
+                        ;;
+                    patch|p)
+                        git add -p "$@"
                         ;;
                     rm)
-                        if [[ "$#" -eq 0 ]]; then
-                            local repo_root current_dir staged
-                            repo_root=$(git rev-parse --show-toplevel)
-                            current_dir=$(pwd)
-                            staged=$(git diff --cached --name-only | fzf --multi --prompt="Unstage file: " --height=30%)
-                            if [[ -n "$staged" ]]; then
-                                readarray -t files_to_unstage <<< "$staged"
-                                local files_for_reset=() file
-                                for file in "${files_to_unstage[@]}"; do
-                                    local abs_from_root="$repo_root/$file"
-                                    local rel_from_cwd
-                                    if command -v realpath >/dev/null 2>&1; then
-                                        rel_from_cwd=$(realpath --relative-to="$current_dir" "$abs_from_root" 2>/dev/null || echo "$file")
-                                    else
-                                        rel_from_cwd="$file"
-                                    fi
-                                    [[ -e "$rel_from_cwd" ]] && files_for_reset+=("$rel_from_cwd") || files_for_reset+=("$file")
-                                done
-                                [[ "${#files_for_reset[@]}" -eq 0 ]] && return 1
-                                if git reset HEAD -- "${files_for_reset[@]}" > /dev/null; then
-                                    for f in "${files_to_unstage[@]}"; do echo "- $f"; done
-                                fi
-                            fi
-                        else
-                            if git reset HEAD -- "$@" > /dev/null; then
-                                for f in "$@"; do echo "- $f"; done
-                            fi
-                        fi
+                        _g_unstage_files "$@"
                         ;;
                     undo)
                         if [[ $# -eq 0 ]]; then
-                            echo "Usage: g stage undo <number>  OR  g stage undo <path> [<path>...]" >&2
-                            return 1
+                            _g_require_fzf || {
+                                echo "Usage: g stage undo [<number> | <path>...]" >&2
+                                return 1
+                            }
+                            local selected files_to_undo=()
+                            selected=$(git diff --name-only | fzf --multi --prompt="Discard unstaged changes in: " --height=40% --layout=reverse --border --preview="git diff --color=always -- {}")
+                            [[ -z "$selected" ]] && return 0
+                            readarray -t files_to_undo <<< "$selected"
+                            read -r -p "Discard working tree changes in ${#files_to_undo[@]} file(s)? [y/N] " answer
+                            case "$answer" in [Yy]*) git restore -- "${files_to_undo[@]}" ;; *) return 1 ;; esac
+                            return $?
                         fi
-                        if [[ $# -eq 1 && "$1" =~ ^[0-9]+$ ]]; then
+                        if [[ $# -eq 1 && "$1" =~ ^[0-9]+$ && ! -e "$1" ]]; then
                             local steps="$1" target_ref="HEAD~$steps"
                             git rev-parse --verify "$target_ref" >/dev/null 2>&1 || return 1
-                            read -r -p "Discard all uncommitted stages and move HEAD back $steps commit(s)? [y/N] " answer
-                            case "$answer" in [Yy]*) git reset --hard "$target_ref" ;; *) return 1 ;; esac
+                            read -r -p "Discard all uncommitted changes and hard-reset back $steps commit(s)? [y/N] " answer
+                            case "$answer" in
+                                [Yy]*)
+                                    _g_save_backup
+                                    git reset --hard "$target_ref"
+                                    echo "Reset complete. (Run 'g history restore' to undo this reset)"
+                                    ;;
+                                *) return 1 ;;
+                            esac
                         else
                             git restore -- "$@"
                         fi
                         ;;
-                    clean) git clean -fd ;;
+                    clean)
+                        local dry
+                        dry=$(git clean -fdn)
+                        [[ -z "$dry" ]] && { echo "Working tree is already clean."; return 0; }
+                        echo "$dry"
+                        read -r -p "Proceed with removing these untracked files/directories? [y/N] " ans
+                        case "$ans" in [Yy]*) git clean -fd ;; *) return 1 ;; esac
+                        ;;
                     *) return 1 ;;
                 esac
                 ;;
-            history) 
+            draft)
                 shift
-                local sub="$1"
+                local sub="${1:-ls}"
+                [[ $# -gt 0 ]] && shift
+                case "$sub" in
+                    -h|--help) echo "Usage: g draft {new|save|use|ls|show|rm}" >&2; return 0 ;;
+                    new|save)
+                        local keep_untracked=1 msg=""
+                        while [[ $# -gt 0 ]]; do
+                            case "$1" in
+                                --tracked-only) keep_untracked=0; shift ;;
+                                -m|--message) msg="${2:-}"; shift 2 2>/dev/null || shift ;;
+                                *) msg+="${msg:+ }$1"; shift ;;
+                            esac
+                        done
+                        local args=()
+                        (( keep_untracked )) && args+=("-u")
+                        [[ -n "$msg" ]] && args+=("-m" "$msg")
+                        git stash push "${args[@]}"
+                        ;;
+                    ls|list)
+                        git stash list
+                        ;;
+                    use|show)
+                        local keep=0 target=""
+                        while [[ $# -gt 0 ]]; do
+                            case "$1" in
+                                -k|--keep) keep=1; shift ;;
+                                *) target="$1"; shift ;;
+                            esac
+                        done
+                        if [[ -z "$target" ]]; then
+                            _g_require_fzf || return 1
+                            local selected
+                            selected=$(git stash list | fzf --prompt="Select draft to $sub: " --height=40% --layout=reverse --border --preview="git stash show -p --color=always {1}" | cut -d: -f1)
+                            [[ -z "$selected" ]] && return 0
+                            target="$selected"
+                        elif [[ "$target" =~ ^[0-9]+$ ]]; then
+                            target="stash@{$target}"
+                        fi
+                        if [[ "$sub" == "show" ]]; then
+                            git stash show -p "$target"
+                        elif (( keep )); then
+                            git stash apply "$target"
+                        else
+                            git stash pop "$target"
+                        fi
+                        ;;
+                    rm)
+                        if [[ "${1:-}" == "-a" || "${1:-}" == "--all" ]]; then
+                            read -r -p "Delete ALL saved drafts permanently? [y/N] " ans
+                            case "$ans" in [Yy]*) git stash clear ;; *) return 1 ;; esac
+                            return $?
+                        fi
+                        local target="${1:-}"
+                        if [[ -z "$target" ]]; then
+                            _g_require_fzf || return 1
+                            local selected
+                            selected=$(git stash list | fzf --multi --prompt="Draft(s) to delete: " --height=40% --layout=reverse --border --preview="git stash show -p --color=always {1}" | cut -d: -f1)
+                            [[ -z "$selected" ]] && return 0
+                            while IFS= read -r s; do
+                                [[ -n "$s" ]] && git stash drop "$s"
+                            done < <(printf '%s\n' "$selected" | sort -r)
+                        else
+                            [[ "$target" =~ ^[0-9]+$ ]] && target="stash@{$target}"
+                            git stash drop "$target"
+                        fi
+                        ;;
+                    *) return 1 ;;
+                esac
+                ;;
+            history)
+                shift
+                local sub="${1:-}"
                 shift || true
                 case "$sub" in
-                    -h|--help|"") echo "Usage: g history {session|join|rename|rm}" >&2; return 0 ;;
+                    -h|--help|"") echo "Usage: g history {session|fixup|join|rename|rm|undo|restore}" >&2; return 0 ;;
+                    undo)
+                        local steps="${1:-1}"
+                        [[ ! "$steps" =~ ^[0-9]+$ ]] && return 1
+                        _g_save_backup
+                        git reset --soft "HEAD~$steps"
+                        echo "Moved HEAD back $steps commit(s) (changes kept staged)."
+                        ;;
+                    restore)
+                        local branch backup_ref backup_sha
+                        branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "HEAD")
+                        backup_ref="refs/g-backup/$branch"
+                        if ! backup_sha=$(git rev-parse --verify "$backup_ref" 2>/dev/null); then
+                            echo "error: no history backup found for branch '$branch'." >&2
+                            return 1
+                        fi
+                        echo "Backup found for '$branch' at commit:"
+                        git --no-pager log -1 --oneline "$backup_sha"
+                        read -r -p "Restore '$branch' to this state? [y/N] " ans
+                        case "$ans" in
+                            [Yy]*)
+                                git reset --hard "$backup_sha"
+                                ;;
+                            *) return 1 ;;
+                        esac
+                        ;;
+                    fixup|fix)
+                        if git diff --cached --quiet 2>/dev/null; then
+                            echo "error: no staged changes to fixup. Stage your changes first (e.g., 'g . <file>')." >&2
+                            return 1
+                        fi
+                        local target_ref="" new_message="" commit_hash=""
+                        while [[ $# -gt 0 ]]; do
+                            case "$1" in
+                                -m|--message) shift; new_message="$*"; break ;;
+                                *) [[ -z "$target_ref" ]] && target_ref="$1"; shift ;;
+                            esac
+                        done
+                        if [[ -z "$target_ref" ]]; then
+                            _g_require_fzf || return 1
+                            local selected
+                            selected=$(git log --pretty=format:'%h %s [%an]' | fzf --prompt="Select commit to fixup with staged changes: " --height=50% --layout=reverse --border --preview="git show --color=always {1}")
+                            [[ -z "$selected" ]] && return 1
+                            target_ref="${selected%% *}"
+                        elif [[ "$target_ref" =~ ^[0-9]+$ ]]; then
+                            (( target_ref == 0 )) && target_ref="HEAD" || target_ref="HEAD~$target_ref"
+                        fi
+
+                        commit_hash=$(git rev-parse --verify "$target_ref" 2>/dev/null) || {
+                            echo "error: invalid commit '$target_ref'." >&2
+                            return 1
+                        }
+
+                        _g_save_backup
+
+                        local head_hash
+                        head_hash=$(git rev-parse HEAD)
+                        if [[ "$commit_hash" == "$head_hash" ]]; then
+                            if [[ -n "$new_message" ]]; then
+                                git commit --amend -m "$new_message"
+                            else
+                                git commit --amend --no-edit
+                            fi
+                            return $?
+                        fi
+
+                        local parent_hash rebase_args=()
+                        if parent_hash=$(git rev-parse --verify "${commit_hash}^" 2>/dev/null); then
+                            rebase_args=("$parent_hash")
+                        else
+                            rebase_args=("--root")
+                        fi
+
+                        git commit --fixup="$commit_hash" || return 1
+                        if ! GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash --autostash "${rebase_args[@]}"; then
+                            echo "warning: conflict occurred while propagating fixup." >&2
+                            echo "Resolve with 'g conflict resolve' + 'g conflict continue', or undo with 'g conflict abort' + 'g history restore'." >&2
+                            return 1
+                        fi
+                        if [[ -n "$new_message" ]]; then
+                            g history rename "$commit_hash" -m "$new_message" 2>/dev/null || true
+                        fi
+                        echo "Successfully folded staged changes into ${commit_hash:0:7} and updated subsequent commits."
+                        ;;
                     session)
-                        local subcmd="$1"
+                        local subcmd="${1:-}"
                         shift || true
                         local git_dir state_file
                         git_dir=$(git rev-parse --git-dir 2>/dev/null) || return 1
                         state_file="$git_dir/g-edit-state"
                         case "$subcmd" in
                             new)
-                                local target="$1" commit_to_edit
+                                _g_require_clean_tree || return 1
+                                [[ -f "$state_file" ]] && { echo "error: an edit session is already active." >&2; return 1; }
+                                local target="${1:-}" commit_to_edit
                                 shift || true
                                 if [[ -z "$target" ]]; then
+                                    _g_require_fzf || return 1
                                     local selected
-                                    selected=$(git log --pretty=format:'%h %s [%an]' | fzf --prompt="Select commit to edit: " --height=50%)
+                                    selected=$(git log --pretty=format:'%h %s [%an]' | fzf --prompt="Select commit to edit: " --height=50% --layout=reverse --border --preview="git show --color=always {1}")
                                     [[ -z "$selected" ]] && return 1
                                     commit_to_edit="${selected%% *}"
                                 else
                                     if [[ "$target" =~ ^[0-9]+$ ]]; then commit_to_edit="HEAD~$target"
                                     else commit_to_edit="$target"; fi
                                 fi
-                                local commit_hash parent_hash current_branch
+                                local commit_hash parent_hash current_branch orig_msg
                                 commit_hash=$(git rev-parse --verify "$commit_to_edit" 2>/dev/null) || return 1
-                                parent_hash=$(git rev-parse "${commit_hash}^" 2>/dev/null) || return 1
+                                parent_hash=$(git rev-parse "${commit_hash}^" 2>/dev/null) || {
+                                    echo "error: cannot start session on root commit (use 'g history fixup' or 'g history rename' instead)." >&2
+                                    return 1
+                                }
                                 current_branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null)
                                 [[ -z "$current_branch" ]] && return 1
-                                [[ -f "$state_file" ]] && return 1
-                                { printf '%s\n' "$current_branch"; printf '%s\n' "$commit_hash"; } > "$state_file"
+                                orig_msg=$(git log -1 --pretty=%s "$commit_hash" 2>/dev/null || true)
+                                _g_save_backup
+                                { printf '%s\n' "$current_branch"; printf '%s\n' "$commit_hash"; printf '%s\n' "$orig_msg"; } > "$state_file"
                                 local short_hash=${commit_hash:0:7} work_branch="g-edit-${short_hash}"
                                 git branch "$work_branch" "$current_branch" || return 1
                                 git checkout "$work_branch" || return 1
                                 git reset --hard "$commit_hash" || return 1
                                 git reset --soft "$parent_hash" || return 1
+                                echo "Session started on '$work_branch' (original message: \"$orig_msg\")."
                                 ;;
                             ls|list)
                                 if [[ -f "$state_file" ]]; then
-                                    local orig old
-                                    { read -r orig; read -r old; } < "$state_file"
+                                    local orig old msg
+                                    { read -r orig; read -r old; read -r msg; } < "$state_file"
                                     echo "Active Edit Session:"
-                                    echo "  Original branch: $orig"
-                                    echo "  Target commit:   $old"
-                                    echo "  Temp branch:     g-edit-${old:0:7}"
+                                    echo "  Original branch:  $orig"
+                                    echo "  Target commit:    $old"
+                                    echo "  Original message: ${msg:-<none>}"
+                                    echo "  Temp branch:      g-edit-${old:0:7}"
                                 else
                                     echo "No active edit sessions."
                                 fi
@@ -218,7 +390,7 @@ EOF
                                 git checkout "$orig"
                                 git branch -D "g-edit-${old:0:7}" 2>/dev/null || true
                                 rm -f "$state_file"
-                                echo "Edit session removed."
+                                echo "Edit session aborted and removed."
                                 ;;
                             apply)
                                 local delete_temp_branch=0
@@ -227,11 +399,20 @@ EOF
                                     shift
                                 done
                                 [[ ! -f "$state_file" ]] && return 1
-                                local original_branch old_commit_hash
-                                { read -r original_branch; read -r old_commit_hash; } < "$state_file"
+                                local original_branch old_commit_hash orig_msg
+                                { read -r original_branch; read -r old_commit_hash; read -r orig_msg; } < "$state_file"
                                 [[ -z "$original_branch" || -z "$old_commit_hash" ]] && return 1
+                                # Auto-commit staged changes if user hasn't committed yet inside the session
+                                if ! git diff --cached --quiet 2>/dev/null; then
+                                    local commit_msg=""
+                                    read -e -i "$orig_msg" -p "Commit message for session changes: " commit_msg
+                                    [[ -z "$commit_msg" ]] && return 1
+                                    git commit -m "$commit_msg" || return 1
+                                fi
+                                _g_require_clean_tree || return 1
                                 git rev-parse --verify "$original_branch" >/dev/null 2>&1 || return 1
                                 git rev-parse --verify "$old_commit_hash" >/dev/null 2>&1 || return 1
+                                git update-ref "refs/g-backup/$original_branch" "$(git rev-parse "$original_branch")" 2>/dev/null || true
                                 git rebase --onto HEAD "$old_commit_hash" "$original_branch" || return 1
                                 rm -f "$state_file"
                                 if [[ "$delete_temp_branch" -eq 1 ]]; then
@@ -243,72 +424,141 @@ EOF
                         esac
                         ;;
                     join)
-                        local git_dir head_full root_hash root_short commits=() message=""
-                        git_dir=$(git rev-parse --git-dir 2>/dev/null) || return 1
-                        git diff-index --quiet HEAD -- || return 1
+                        _g_require_clean_tree || return 1
+                        local head_full commits=() message=""
                         head_full=$(git rev-parse HEAD)
-                        root_hash=$(git rev-list --max-parents=0 HEAD 2>/dev/null | head -n1 || true)
-                        [[ -n "$root_hash" ]] && root_short=$(git rev-parse --short "$root_hash" 2>/dev/null || true)
+
+                        if [[ $# -ge 1 && "$1" =~ ^[0-9]+$ ]]; then
+                            local count="$1"; shift
+                            [[ "$count" -lt 2 ]] && { echo "error: need at least 2 commits to join." >&2; return 1; }
+                            while [[ $# -gt 0 ]]; do
+                                case "$1" in -m|--message) shift; message="$*"; break ;; *) shift ;; esac
+                            done
+                            local target_parent="HEAD~$count"
+                            git rev-parse --verify "$target_parent" >/dev/null 2>&1 || return 1
+                            if [[ -z "$message" ]]; then
+                                read -r -p "Squash commit message: " message
+                                [[ -z "$message" ]] && return 1
+                            fi
+                            _g_save_backup
+                            git reset --soft "$target_parent" && git commit -m "$message"
+                            return $?
+                        fi
+
                         if [[ $# -eq 0 ]]; then
-                            local commits_list=""
-                            while read -r h rest; do
-                                [[ -n "$root_short" && "$h" == "$root_short" ]] && continue
-                                commits_list+="$h $rest"$'\n'
-                            done < <(git log --pretty=format:'%h %s [%an]' 2>/dev/null)
+                            _g_require_fzf || return 1
                             local selected
-                            selected=$(printf '%s' "$commits_list" | fzf --multi --prompt="Select commits to squash: " --height=50%)
+                            selected=$(git log --pretty=format:'%h %s [%an]' 2>/dev/null | fzf --multi --prompt="Select commits to join (oldest selected becomes target): " --height=50% --layout=reverse --border --preview="git show --color=always {1}")
                             [[ -z "$selected" ]] && return 1
                             local short_hashes=()
                             while IFS= read -r line; do [[ -n "$line" ]] && short_hashes+=("${line%% *}"); done <<< "$selected"
                             local h full
                             for h in "${short_hashes[@]}"; do
-                                full=$(git rev-parse "$h" 2>/dev/null) || return 1
-                                [[ -n "$root_hash" && "$full" == "$root_hash" ]] && continue
+                                full=$(git rev-parse --verify "$h" 2>/dev/null) || return 1
                                 commits+=( "$full" )
                             done
-                            read -r -p "Squash commit message: " message
-                            [[ -z "$message" ]] && return 1
                         else
                             while [[ $# -gt 0 ]]; do
                                 case "$1" in
                                     -m|--message) shift; message="$*"; break ;;
                                     *)
                                         local full
-                                        full=$(git rev-parse "$1" 2>/dev/null) || return 1
-                                        [[ -n "$root_hash" && "$full" == "$root_hash" ]] && return 1
+                                        full=$(git rev-parse --verify "$1" 2>/dev/null) || return 1
                                         commits+=( "$full" )
                                         shift ;;
                                 esac
                             done
-                            [[ "${#commits[@]}" -lt 1 ]] && return 1
-                            if [[ -z "$message" ]]; then
-                                read -r -p "Squash commit message: " message
-                                [[ -z "$message" ]] && return 1
-                            fi
                         fi
-                        [[ "${#commits[@]}" -lt 2 ]] && return 1
-                        local c
+                        [[ "${#commits[@]}" -lt 2 ]] && { echo "error: select at least 2 commits to join." >&2; return 1; }
+
+                        local c oldest=""
                         for c in "${commits[@]}"; do
                             git merge-base --is-ancestor "$c" "$head_full" 2>/dev/null || return 1
                         done
-                        local oldest="" max_dist=-1 dist
-                        for c in "${commits[@]}"; do
-                            if git rev-parse "${c}^" >/dev/null 2>&1; then dist=$(git rev-list --count "${c}^..HEAD")
-                            else dist=$(git rev-list --count "${c}..HEAD"); fi
-                            if [[ "$dist" -gt "$max_dist" ]]; then max_dist=$dist; oldest="$c"; fi
-                        done
-                        local parent_oldest
-                        parent_oldest=$(git rev-parse "${oldest}^" 2>/dev/null) || return 1
-                        read -r -p "Proceed? This rewrites history. [y/N] " answer2
+                        while IFS= read -r c; do
+                            local s
+                            for s in "${commits[@]}"; do
+                                [[ "$s" == "$c" ]] && oldest="$s" && break 2
+                            done
+                        done < <(git rev-list --reverse "$head_full" 2>/dev/null)
+                        [[ -z "$oldest" ]] && return 1
+
+                        if [[ -z "$message" ]]; then
+                            read -r -p "Squash commit message: " message
+                            [[ -z "$message" ]] && return 1
+                        fi
+                        read -r -p "Join ${#commits[@]} selected commits into ${oldest:0:7}? This rewrites history. [y/N] " answer2
                         case "$answer2" in [Yy]*) ;; *) return 1 ;; esac
-                        git reset --soft "$parent_oldest" || return 1
-                        git commit -m "$message" || return 1
+
+                        _g_save_backup
+                        local git_dir seq_editor msg_editor rebase_args=() parent_oldest
+                        git_dir=$(git rev-parse --git-dir 2>/dev/null) || return 1
+                        if parent_oldest=$(git rev-parse --verify "${oldest}^" 2>/dev/null); then
+                            rebase_args=("$parent_oldest")
+                        else
+                            rebase_args=("--root")
+                        fi
+
+                        seq_editor="$git_dir/g-join-sequence-editor.sh"
+                        msg_editor="$git_dir/g-join-msg-editor.sh"
+                        cat > "$seq_editor" <<'EOF'
+#!/bin/sh
+file="$1"
+tmp="$file.tmp"
+: > "$tmp"
+oldest="$G_JOIN_OLDEST"
+targets=" $G_JOIN_TARGETS "
+while IFS= read -r line; do
+    case "$line" in
+        pick\ *)
+            set -- $line
+            full=$(command git rev-parse --verify "$2" 2>/dev/null || echo "")
+            if [ "$full" = "$oldest" ]; then
+                echo "reword ${line#pick }" >> "$tmp"
+                for f in $G_JOIN_FIXUPS; do
+                    echo "fixup $f" >> "$tmp"
+                done
+                continue
+            fi
+            case "$targets" in
+                *" $full "*) continue ;;
+            esac
+            echo "$line" >> "$tmp"
+            ;;
+        *) echo "$line" >> "$tmp" ;;
+    esac
+done < "$file"
+mv "$tmp" "$file"
+EOF
+                        chmod +x "$seq_editor"
+                        cat > "$msg_editor" <<'EOF'
+#!/bin/sh
+file="$1"
+printf '%s\n' "$G_JOIN_MESSAGE" > "$file"
+EOF
+                        chmod +x "$msg_editor"
+
+                        local fixups=()
+                        while IFS= read -r c; do
+                            [[ "$c" == "$oldest" ]] && continue
+                            local s
+                            for s in "${commits[@]}"; do
+                                [[ "$s" == "$c" ]] && fixups+=("$c") && break
+                            done
+                        done < <(git rev-list --reverse "$head_full" 2>/dev/null)
+
+                        export G_JOIN_OLDEST="$oldest"
+                        export G_JOIN_TARGETS="${commits[*]}"
+                        export G_JOIN_FIXUPS="${fixups[*]}"
+                        export G_JOIN_MESSAGE="$message"
+                        GIT_SEQUENCE_EDITOR="$seq_editor" GIT_EDITOR="$msg_editor" git rebase -i "${rebase_args[@]}"
                         ;;
                     rename)
                         local target_ref="" commit_hash="" new_message=""
                         if [[ "$#" -eq 0 ]]; then
+                            _g_require_fzf || return 1
                             local selected
-                            selected=$(git log --pretty=format:'%h %s [%an]' | fzf --prompt="Select commit to rename: " --height=50% --layout=reverse --border)
+                            selected=$(git log --pretty=format:'%h %s [%an]' | fzf --prompt="Select commit to rename: " --height=50% --layout=reverse --border --preview="git show --color=always {1}")
                             [[ -z "$selected" ]] && return 1
                             target_ref="${selected%% *}"
                         else
@@ -319,58 +569,75 @@ EOF
                             done
                         fi
                         commit_hash=$(git rev-parse --verify "$target_ref" 2>/dev/null) || return 1
-                        if [[ -z "$new_message" ]]; then
-                            local old_message
-                            old_message=$(git log -1 --pretty=%B "$commit_hash")
-                            read -r -p "New commit message: " new_message
-                            [[ -z "$new_message" ]] && return 1
-                        fi
                         local head_hash
                         head_hash=$(git rev-parse HEAD)
+                        if [[ "$commit_hash" != "$head_hash" ]]; then
+                            _g_require_clean_tree || return 1
+                        fi
+                        if [[ -z "$new_message" ]]; then
+                            local old_subject
+                            old_subject=$(git log -1 --pretty=%s "$commit_hash")
+                            read -e -i "$old_subject" -p "New commit message: " new_message
+                            [[ -z "$new_message" ]] && return 1
+                        fi
+                        _g_save_backup
                         if [[ "$commit_hash" == "$head_hash" ]]; then
                             git commit --amend -m "$new_message"
                             return $?
                         fi
-                        local parent_hash2 git_dir2 seq_editor msg_editor
-                        parent_hash2=$(git rev-parse "${commit_hash}^" 2>/dev/null) || return 1
+                        local parent_hash2 git_dir2 seq_editor msg_editor rebase_args=()
+                        if parent_hash2=$(git rev-parse --verify "${commit_hash}^" 2>/dev/null); then
+                            rebase_args=("$parent_hash2")
+                        else
+                            rebase_args=("--root")
+                        fi
                         git_dir2=$(git rev-parse --git-dir 2>/dev/null) || return 1
                         seq_editor="$git_dir2/g-rename-sequence-editor.sh"
                         msg_editor="$git_dir2/g-rename-msg-editor.sh"
-                        if [[ ! -x "$seq_editor" ]]; then
-                            cat > "$seq_editor" <<'EOF'
+                        cat > "$seq_editor" <<'EOF'
 #!/bin/sh
 file="$1"
 tmp="$file.tmp"
 : > "$tmp"
 target="$G_RENAME_TARGET"
 while IFS= read -r line; do
-    case "$line" in "pick $target "*) echo "reword ${line#pick }" >> "$tmp" ;; *) echo "$line" >> "$tmp" ;; esac
+    case "$line" in
+        pick\ *)
+            set -- $line
+            full_hash=$(command git rev-parse --verify "$2" 2>/dev/null || echo "")
+            if [ "$full_hash" = "$target" ]; then
+                echo "reword ${line#pick }" >> "$tmp"
+                continue
+            fi
+            echo "$line" >> "$tmp"
+            ;;
+        *) echo "$line" >> "$tmp" ;;
+    esac
 done < "$file"
 mv "$tmp" "$file"
 EOF
-                            chmod +x "$seq_editor"
-                        fi
-                        if [[ ! -x "$msg_editor" ]]; then
-                            cat > "$msg_editor" <<'EOF'
+                        chmod +x "$seq_editor"
+                        cat > "$msg_editor" <<'EOF'
 #!/bin/sh
 file="$1"
 printf '%s\n' "$G_RENAME_NEW_MESSAGE" > "$file"
 EOF
-                            chmod +x "$msg_editor"
-                        fi
+                        chmod +x "$msg_editor"
                         export G_RENAME_TARGET="$commit_hash"
                         export G_RENAME_NEW_MESSAGE="$new_message"
-                        GIT_SEQUENCE_EDITOR="$seq_editor" GIT_EDITOR="$msg_editor" git rebase -i "$parent_hash2"
+                        GIT_SEQUENCE_EDITOR="$seq_editor" GIT_EDITOR="$msg_editor" git rebase -i "${rebase_args[@]}"
                         ;;
                     rm)
+                        _g_require_clean_tree || return 1
                         local targets=()
                         if [[ "$#" -eq 0 ]]; then
+                            _g_require_fzf || return 1
                             local selected
-                            selected=$(git log --oneline | fzf --multi --prompt="Select commits to delete: " --height=50%)
+                            selected=$(git log --oneline | fzf --multi --prompt="Select commits to delete: " --height=50% --layout=reverse --border --preview="git show --color=always {1}")
                             [[ -z "$selected" ]] && return 1
                             while IFS= read -r line; do
                                 [[ -z "$line" ]] && continue
-                                local short="${line%% *}" local hash
+                                local short="${line%% *}" hash
                                 if hash=$(git rev-parse --verify "$short" 2>/dev/null); then targets+=("$hash"); fi
                             done <<< "$selected"
                         else
@@ -383,9 +650,9 @@ EOF
                                     [[ "$n" -eq 1 ]] && ref="HEAD" || ref="HEAD~$n"
                                 else
                                     ref="$arg"
-                               fi
-                               if ! hash=$(git rev-parse --verify "$ref" 2>/dev/null); then return 1; fi
-                               targets+=("$hash")
+                                fi
+                                if ! hash=$(git rev-parse --verify "$ref" 2>/dev/null); then return 1; fi
+                                targets+=("$hash")
                             done
                         fi
                         [[ "${#targets[@]}" -eq 0 ]] && return 1
@@ -404,10 +671,15 @@ EOF
                             for h in "${uniq_targets[@]}"; do [[ "$h" == "$c" ]] && base_commit="$h" && break 2; done
                         done < <(git rev-list --reverse "$head_hash" 2>/dev/null)
                         [[ -z "$base_commit" ]] && return 1
-                        local parent_hash
-                        parent_hash=$(git rev-parse "${base_commit}^" 2>/dev/null) || return 1
-                        read -r -p "Proceed with removing these commits? [y/n] " answer
+                        local parent_hash rebase_args=()
+                        if parent_hash=$(git rev-parse --verify "${base_commit}^" 2>/dev/null); then
+                            rebase_args=("$parent_hash")
+                        else
+                            rebase_args=("--root")
+                        fi
+                        read -r -p "Proceed with removing ${#uniq_targets[@]} commit(s)? [y/N] " answer
                         case "$answer" in [Yy]*) ;; *) return 1 ;; esac
+                        _g_save_backup
                         local git_dir seq_editor
                         git_dir=$(git rev-parse --git-dir 2>/dev/null) || return 1
                         seq_editor="$git_dir/g-rm-sequence-editor.sh"
@@ -421,7 +693,6 @@ while IFS= read -r line; do
     case "$line" in
         pick\ *|edit\ *|reword\ *|fixup\ *|squash\ *)
             set -- $line
-            cmd="$1"
             hash="$2"
             full_hash=$(command git rev-parse --verify "$hash" 2>/dev/null || echo "")
             if [ -n "$full_hash" ]; then
@@ -436,36 +707,42 @@ mv "$tmp" "$file"
 EOF
                         chmod +x "$seq_editor"
                         export G_RM_COMMITS_FULL="${uniq_targets[*]}"
-                        GIT_SEQUENCE_EDITOR="$seq_editor" git rebase -i "$parent_hash"
+                        GIT_SEQUENCE_EDITOR="$seq_editor" git rebase -i "${rebase_args[@]}"
                         ;;
                     *) return 1 ;;
                 esac
                 ;;
             commit)
                 shift
-                local subcmd="$1"
+                local subcmd="${1:-}"
                 shift || true
                 case "$subcmd" in
+                    -h|--help|"") echo "Usage: g commit {new|amend|ls|show|diff|type|context}" >&2; return 0 ;;
                     new)
-                        local msg="" c_ctx=""
+                        local msg="" c_ctx="" stage_all=0
                         while [[ $# -gt 0 ]]; do
                             case "$1" in
+                                -a|--all) stage_all=1; shift ;;
                                 -c|--context) c_ctx="${2:-}"; shift 2 2>/dev/null || shift ;;
                                 *) msg+="${msg:+ }$1"; shift ;;
                             esac
                         done
-                        
+                        (( stage_all )) && git add -A
                         if [[ -z "$msg" ]]; then
-                            read -e -p "Commit message: " msg
+                            local git_dir state_file default_msg=""
+                            git_dir=$(git rev-parse --git-dir 2>/dev/null || true)
+                            state_file="$git_dir/g-edit-state"
+                            if [[ -f "$state_file" ]]; then
+                                { read -r _; read -r _; read -r default_msg; } < "$state_file"
+                            fi
+                            read -e -i "$default_msg" -p "Commit message: " msg
                         fi
                         [[ -z "$msg" ]] && return 1
-
                         local prefix=""
                         if [[ "$msg" =~ ^([a-zA-Z]+):[[:space:]]*(.*)$ ]]; then
                             prefix="${BASH_REMATCH[1]}"
                             msg="${BASH_REMATCH[2]}"
                         fi
-
                         local commit_msg="$msg"
                         if [[ -n "$prefix" ]]; then
                             if [[ -n "$c_ctx" ]]; then
@@ -476,31 +753,60 @@ EOF
                         elif [[ -n "$c_ctx" ]]; then
                             commit_msg="(${c_ctx}): ${msg}"
                         fi
-
                         git commit -m "$commit_msg"
+                        ;;
+                    amend)
+                        local no_edit=0 msg=""
+                        while [[ $# -gt 0 ]]; do
+                            case "$1" in
+                                --no-edit) no_edit=1; shift ;;
+                                -m|--message) msg="${2:-}"; shift 2 2>/dev/null || shift ;;
+                                *) msg+="${msg:+ }$1"; shift ;;
+                            esac
+                        done
+                        _g_save_backup
+                        if (( no_edit )); then
+                            git commit --amend --no-edit
+                        elif [[ -n "$msg" ]]; then
+                            git commit --amend -m "$msg"
+                        else
+                            git commit --amend
+                        fi
                         ;;
                     type|context)
                         local kind="$subcmd"
-                        local op="$1"
+                        local op="${1:-ls}"
                         shift || true
                         local config_key="g.commit.${kind}"
                         case "$op" in
                             new|set)
-                                [[ -z "$1" ]] && return 1
+                                [[ -z "${1:-}" ]] && return 1
                                 git config --global --unset-all "$config_key" "^$1$" 2>/dev/null || true
                                 git config --global --add "$config_key" "$1"
                                 ;;
                             list|ls)
-                                git config --global --get-all "$config_key" || true
+                                if [[ "$kind" == "type" ]]; then _g_get_types; else _g_get_contexts; fi
                                 ;;
                             rm)
-                                [[ -z "$1" ]] && return 1
+                                [[ -z "${1:-}" ]] && return 1
                                 git config --global --unset-all "$config_key" "^$1$" 2>/dev/null || true
                                 ;;
                             *) return 1 ;;
                         esac
                         ;;
-                    list|ls) git log --oneline --decorate --graph -n "${1:-10}" ;;
+                    list|ls)
+                        git log --oneline --decorate --graph --color=always -n "${1:-15}"
+                        ;;
+                    show)
+                        if [[ -n "${1:-}" ]]; then
+                            git show "$1"
+                        else
+                            _g_require_fzf || { git show HEAD; return; }
+                            local selected
+                            selected=$(git log --oneline --color=always -n 100 | fzf --ansi --prompt="Inspect commit: " --height=60% --layout=reverse --border --preview="git show --color=always {1}")
+                            [[ -n "$selected" ]] && git show "${selected%% *}"
+                        fi
+                        ;;
                     diff)
                         if [[ $# -eq 0 ]]; then git diff; return; fi
                         git difftool -t vimdiff -y "$@"
@@ -513,20 +819,36 @@ EOF
                 local sub="${1:-}"
                 shift || true
                 case "$sub" in
-                    -h|--help) echo "Usage: g branch {new|ls|rm|send|rename|rebase|ff|merge|sync}" >&2; return 0 ;;
+                    -h|--help) echo "Usage: g branch {new|ls|rm|clean|send|rename|rebase|ff|merge|sync}" >&2; return 0 ;;
                     "") git branch; return 0 ;;
-                    new) [[ -n "$1" ]] && git checkout -b "$1" || return 1 ;;
-                    list|ls) git branch -a ;;
+                    new) [[ -n "${1:-}" ]] && git checkout -b "$1" || return 1 ;;
+                    list|ls) git branch -a -vv ;;
                     rm)
                         local selected branch
-                        if [[ -z "$1" ]]; then
-                            selected=$(git branch --format="%(refname:short)" | fzf --multi --prompt="Branch to delete: " --height=30%)
+                        if [[ -z "${1:-}" ]]; then
+                            _g_require_fzf || return 1
+                            selected=$(git branch --format="%(refname:short)" | fzf --multi --prompt="Branch to delete: " --height=30% --layout=reverse --border --preview="git log --oneline --graph --color=always -n 10 {}")
                             [[ -n "$selected" ]] && while read -r branch; do git branch -D "$branch"; done <<< "$selected"
                         else
-                            git branch -D "$1"
+                            git branch -D "$@"
                         fi
                         ;;
-                    send) git push origin "${1:-HEAD}" ;;
+                    clean)
+                        local current_branch merged=() b
+                        current_branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+                        while IFS= read -r b; do
+                            [[ -z "$b" || "$b" == "$current_branch" || "$b" == "main" || "$b" == "master" || "$b" == "develop" ]] && continue
+                            merged+=("$b")
+                        done < <(git branch --merged --format="%(refname:short)")
+                        if [[ ${#merged[@]} -eq 0 ]]; then
+                            echo "No merged local branches to clean."
+                            return 0
+                        fi
+                        echo "Merged branches to delete: ${merged[*]}"
+                        read -r -p "Delete these branches? [y/N] " ans
+                        case "$ans" in [Yy]*) git branch -d "${merged[@]}" ;; *) return 1 ;; esac
+                        ;;
+                    send) git push -u origin "${1:-HEAD}" ;;
                     sync) git pull "${1:-origin}" --ff ;;
                     rename)
                         local target_branch="" new_name=""
@@ -535,6 +857,7 @@ EOF
                             case "$1" in --name) new_name="$2"; shift 2 ;; *) return 1 ;; esac
                         done
                         if [[ -z "$target_branch" ]]; then
+                            _g_require_fzf || return 1
                             target_branch=$(git branch --format="%(refname:short)" | fzf --prompt="Branch to rename: " --height=30% --layout=reverse --border)
                             [[ -z "$target_branch" ]] && return 1
                         else
@@ -578,18 +901,22 @@ EOF
                             case "$1" in -m|--message) shift; message="$*"; break ;; *) branches+=("$1"); shift ;; esac
                         done
                         if [[ "${#branches[@]}" -eq 0 ]]; then
+                            _g_require_fzf || return 1
                             local selected
                             selected=$(git branch --format="%(refname:short)" | fzf --multi --prompt="Branches to merge into current: " --height=40% --layout=reverse --border)
                             [[ -z "$selected" ]] && return 1
-                            read -r -a branches <<< "$selected"
+                            readarray -t branches <<< "$selected"
                         fi
                         local b
                         for b in "${branches[@]}"; do git show-ref --verify --quiet "refs/heads/$b" || return 1; done
                         if [[ -z "$message" ]]; then
-                            read -r -p "Merge commit message: " message
-                            [[ -z "$message" ]] && return 1
+                            read -r -p "Merge commit message (leave empty for default): " message
                         fi
-                        git merge "${branches[@]}" -m "$message"
+                        if [[ -n "$message" ]]; then
+                            git merge "${branches[@]}" -m "$message"
+                        else
+                            git merge "${branches[@]}"
+                        fi
                         ;;
                     *)
                         git show-ref --verify --quiet "refs/heads/$sub" && git checkout "$sub" || git branch "$sub" "$@"
@@ -598,15 +925,15 @@ EOF
                 ;;
             tag|tags)
                 shift
-                local subcmd="${1:-}" local all_args=("$subcmd" "${@:2}")
+                local subcmd="${1:-}" all_args=("${1:-}" "${@:2}")
                 shift || true
                 case "$subcmd" in
                     -h|--help) echo "Usage: g tag {new|ls|rm|send|edit}" >&2; return 0 ;;
                     new)
-                        local tagtype="$1" msg="" custom_tag=""
+                        local tagtype="${1:-}" msg="" custom_tag=""
                         shift || true
                         if [[ "$tagtype" == "custom" ]]; then
-                            custom_tag="$1"
+                            custom_tag="${1:-}"
                             shift || true
                             if [[ $# -gt 0 && "$1" != -m && "$1" != --message ]]; then
                                 msg="$*"
@@ -622,14 +949,12 @@ EOF
                             [[ -z "$custom_tag" ]] && return 1
                             new_tag="$custom_tag"
                         else
-                            latest_tag=$(git describe --tags --abbrev=0 2>/dev/null)
+                            latest_tag=$(git describe --tags --abbrev=0 2>/dev/null || true)
                             if [[ -z "$latest_tag" ]]; then new_tag="v0.1.0"
                             else
                                 local major minor patch
                                 IFS='.' read -r major minor patch <<< "${latest_tag#v}"
-                                major=${major:-0}
-                                minor=${minor:-0}
-                                patch=${patch:-0}
+                                major=${major:-0}; minor=${minor:-0}; patch=${patch%%[-+]*}; patch=${patch:-0}
                                 case "$tagtype" in
                                     patch) patch=$((patch + 1));;
                                     minor) minor=$((minor + 1)); patch=0;;
@@ -639,29 +964,38 @@ EOF
                                 new_tag="v$major.$minor.$patch"
                             fi
                         fi
-                        [[ -n "$msg" ]] && git tag "$new_tag" -m "$msg" || git tag "$new_tag"
+                        [[ -n "$msg" ]] && git tag -a "$new_tag" -m "$msg" || git tag "$new_tag"
+                        echo "Created tag: $new_tag"
                         ;;
-                    list|ls) git tag --sort=-creatordate -n ;;
+                    list|ls|"") git tag --sort=-creatordate -n ;;
                     rm)
                         local selected tag
-                        if [[ -z "$1" ]]; then
-                            selected=$(git tag --sort=-creatordate -l | fzf --multi --prompt="Tag to delete: " --height=30%)
+                        if [[ -z "${1:-}" ]]; then
+                            _g_require_fzf || return 1
+                            selected=$(git tag --sort=-creatordate -l | fzf --multi --prompt="Tag to delete: " --height=30% --layout=reverse --border)
                             [[ -n "$selected" ]] && while read -r tag; do git tag -d "$tag"; done <<< "$selected"
                         else
-                            git tag -d "$1"
+                            git tag -d "$@"
                         fi
                         ;;
                     send)
-                        local latest_tag
-                        latest_tag=$(git describe --tags --abbrev=0 2>/dev/null)
-                        [[ -n "$latest_tag" ]] && git push origin "$latest_tag"
+                        if [[ "${1:-}" == "--all" || "${1:-}" == "-a" ]]; then
+                            git push origin --tags
+                        elif [[ -n "${1:-}" ]]; then
+                            git push origin "$1"
+                        else
+                            local latest_tag
+                            latest_tag=$(git describe --tags --abbrev=0 2>/dev/null)
+                            [[ -n "$latest_tag" ]] && git push origin "$latest_tag"
+                        fi
                         ;;
                     edit)
                         local tag="" new_name="" new_desc=""
                         if [[ $# -gt 0 && "$1" != --* ]]; then tag="$1"; shift; fi
                         if [[ -z "$tag" ]]; then
+                            _g_require_fzf || return 1
                             local selected
-                            selected=$(git tag --sort=-creatordate -n | fzf --prompt="Tag to edit: " --height=30%)
+                            selected=$(git tag --sort=-creatordate -n | fzf --prompt="Tag to edit: " --height=30% --layout=reverse --border)
                             [[ -z "$selected" ]] && return 1
                             tag="${selected%% *}"
                         fi
@@ -691,7 +1025,7 @@ EOF
                 local subcmd="${1:-}"
                 shift || true
                 case "$subcmd" in
-                    -h|--help) echo "Usage: g conflict {ls|resolve|diff|<branch>}" >&2; return 0 ;;
+                    -h|--help) echo "Usage: g conflict {ls|resolve|diff|continue|abort|<branch>}" >&2; return 0 ;;
                     ""|"HEAD")
                         local files
                         files=$(git diff --name-only --diff-filter=U)
@@ -724,156 +1058,59 @@ EOF
                         done
                         ;;
                     resolve)
-                        local git_dir state_file
-                        git_dir=$(git rev-parse --git-dir 2>/dev/null) || return 1
-                        state_file="$git_dir/g-edit-state"
-                        if [[ -z "$1" && ! -f "$state_file" ]]; then
-                            local files files=$(git diff --name-only --diff-filter=U)
-                            [[ -z "$files" ]] && return 0
+                        local files
+                        files=$(git diff --name-only --diff-filter=U)
+                        if [[ -z "${1:-}" && -z "$files" ]]; then
+                            echo "No conflicted files to resolve."
+                            return 0
                         fi
-                        if [[ ! -f "$state_file" ]]; then
-                            local current_branch old_commit_hash
-                            current_branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
-                            [[ -z "$current_branch" ]] && return 1
-                            old_commit_hash=$(git rev-parse HEAD)
-                            local has_rebase=0 has_merge=0
-                            [[ -d "$git_dir/rebase-apply" || -d "$git_dir/rebase-merge" ]] && has_rebase=1
-                            [[ -f "$git_dir/MERGE_HEAD" ]] && has_merge=1
-                            [[ "$has_rebase" -eq 1 ]] && return 1
-                            if [[ "$has_merge" -eq 1 ]]; then
-                                local merge_head merge_msg
-                                merge_head=$(cat "$git_dir/MERGE_HEAD" 2>/dev/null || true)
-                                merge_msg=$(cat "$git_dir/MERGE_MSG" 2>/dev/null || true)
-                                [[ -z "$merge_head" ]] && return 1
-                                read -r -p "Proceed? [y/N] " ans
-                                case "$ans" in [Yy]*) ;; *) return 1 ;; esac
-                                { printf '%s\n' "$current_branch"; printf '%s\n' "$old_commit_hash"; } > "$state_file"
-                                local short_hash=${old_commit_hash:0:7} work_branch="g-edit-${short_hash}"
-                                git merge --abort || { rm -f "$state_file"; return 1; }
-                                git branch "$work_branch" "$old_commit_hash" || { rm -f "$state_file"; return 1; }
-                                git checkout "$work_branch" || { rm -f "$state_file"; return 1; }
-                                if [[ -n "$merge_msg" ]]; then git merge -m "$merge_msg" "$merge_head" || true
-                                else git merge "$merge_head" || true; fi
-                            else
-                                { printf '%s\n' "$current_branch"; printf '%s\n' "$old_commit_hash"; } > "$state_file"
-                                local short_hash=${old_commit_hash:0:7} work_branch="g-edit-${short_hash}"
-                                git branch "$work_branch" "$current_branch" || { rm -f "$state_file"; return 1; }
-                                git checkout "$work_branch" || { rm -f "$state_file"; return 1; }
-                            fi
-                        else
-                            local original_branch old_commit_hash
-                            { read -r original_branch; read -r old_commit_hash; } < "$state_file"
-                            local expected_branch="g-edit-${old_commit_hash:0:7}" local current_branch
-                            current_branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
-                            [[ "$current_branch" != "$expected_branch" ]] && return 1
-                        fi
-                        if [[ -z "$1" ]]; then
-                            local files files=$(git diff --name-only --diff-filter=U)
-                            [[ -z "$files" ]] && return 0
-                            local selected selected=$(printf '%s\n' $files | fzf --multi --prompt="Select files to resolve: " --height=40% --layout=reverse --border)
+                        if [[ -z "${1:-}" ]]; then
+                            _g_require_fzf || return 1
+                            local selected f
+                            selected=$(printf '%s\n' $files | fzf --multi --prompt="Select files to resolve: " --height=40% --layout=reverse --border)
                             [[ -z "$selected" ]] && return 1
-                            local f
-                            for f in $selected; do
-                                local file="$f"
-                                [[ ! -f "$file" ]] && continue
-                                ! grep -q '^<<<<<<< ' "$file" 2>/dev/null && continue
-                                local tmp_out tmp_ours tmp_theirs tmp_out=$(mktemp); tmp_ours=$(mktemp); tmp_theirs=$(mktemp)
-                                local in_conflict=0 side="" local -a block_lines ours_lines theirs_lines
-                                while IFS= read -r line || [[ -n "$line" ]]; do
-                                    if [[ "$in_conflict" -eq 0 ]]; then
-                                        case "$line" in
-                                            "<<<<<<< "*) in_conflict=1; side="ours"; block_lines=("$line"); ours_lines=(); theirs_lines=() ;;
-                                            *) printf '%s\n' "$line" >> "$tmp_out" ;;
-                                        esac
-                                    else
-                                        case "$side" in
-                                            ours) if [[ "$line" == "=======" ]]; then block_lines+=("$line"); side="theirs"; else block_lines+=("$line"); ours_lines+=("$line"); fi ;;
-                                            theirs)
-                                                block_lines+=("$line")
-                                                case "$line" in
-                                                    ">>>>>>> "*)
-                                                        printf '%s\n' "${ours_lines[@]}" > "$tmp_ours"
-                                                        printf '%s\n' "${theirs_lines[@]}" > "$tmp_theirs"
-                                                        local plus_file minus_file plus_file=$(mktemp "/tmp/plus-XXXX") minus_file=$(mktemp "/tmp/minus-XXXX")
-                                                        cp "$tmp_ours" "$plus_file"
-                                                        cp "$tmp_theirs" "$minus_file"
-                                                        git --no-pager diff --no-index --color "$plus_file" "$minus_file" || true
-                                                        while true; do
-                                                            if ! read -r -p "Choose [+] plus, [-] minus, [+-] or [-+], [Enter=skip], [q/quit]: " ans </dev/tty; then
-                                                                rm -f "$tmp_out" "$tmp_ours" "$tmp_theirs" "$plus_file" "$minus_file"; return 1
-                                                            fi
-                                                            case "$ans" in
-                                                                "+") printf '%s\n' "${ours_lines[@]}" >> "$tmp_out"; break ;;
-                                                                "-") printf '%s\n' "${theirs_lines[@]}" >> "$tmp_out"; break ;;
-                                                                "+-") printf '%s\n' "${ours_lines[@]}" >> "$tmp_out"; printf '%s\n' "${theirs_lines[@]}" >> "$tmp_out"; break ;;
-                                                                "-+") printf '%s\n' "${theirs_lines[@]}" >> "$tmp_out"; printf '%s\n' "${ours_lines[@]}" >> "$tmp_out"; break ;;
-                                                                "") printf '%s\n' "${block_lines[@]}" >> "$tmp_out"; break ;;
-                                                                q|Q|quit|QUIT) rm -f "$tmp_out" "$tmp_ours" "$tmp_theirs" "$plus_file" "$minus_file"; return 1 ;;
-                                                            esac
-                                                        done
-                                                        rm -f "$plus_file" "$minus_file"
-                                                        in_conflict=0; side=""; block_lines=(); ours_lines=(); theirs_lines=() ;;
-                                                    *) theirs_lines+=("$line") ;;
-                                                esac ;;
-                                        esac
-                                    fi
-                                done < "$file"
-                                rm -f "$tmp_ours" "$tmp_theirs"
-                                [[ "$in_conflict" -ne 0 ]] && { rm -f "$tmp_out"; return 1; }
-                                mv "$tmp_out" "$file"
-                            done
+                            while IFS= read -r f; do
+                                [[ -n "$f" ]] && _g_resolve_file_conflicts "$f"
+                            done <<< "$selected"
                         else
-                            local file="$1"
-                            [[ ! -f "$file" ]] && return 1
-                            ! grep -q '^<<<<<<< ' "$file" 2>/dev/null && return 0
-                            local tmp_out tmp_ours tmp_theirs tmp_out=$(mktemp); tmp_ours=$(mktemp); tmp_theirs=$(mktemp)
-                            local in_conflict=0 side="" local -a block_lines ours_lines theirs_lines
-                            while IFS= read -r line || [[ -n "$line" ]]; do
-                                if [[ "$in_conflict" -eq 0 ]]; then
-                                    case "$line" in
-                                        "<<<<<<< "*) in_conflict=1; side="ours"; block_lines=("$line"); ours_lines=(); theirs_lines=() ;;
-                                        *) printf '%s\n' "$line" >> "$tmp_out" ;;
-                                    esac
-                                else
-                                    case "$side" in
-                                        ours) if [[ "$line" == "=======" ]]; then block_lines+=("$line"); side="theirs"; else block_lines+=("$line"); ours_lines+=("$line"); fi ;;
-                                        theirs)
-                                            block_lines+=("$line")
-                                            case "$line" in
-                                                ">>>>>>> "*)
-                                                    printf '%s\n' "${ours_lines[@]}" > "$tmp_ours"
-                                                    printf '%s\n' "${theirs_lines[@]}" > "$tmp_theirs"
-                                                    local plus_file minus_file plus_file=$(mktemp "/tmp/plus-XXXX") minus_file=$(mktemp "/tmp/minus-XXXX")
-                                                    cp "$tmp_ours" "$plus_file"
-                                                    cp "$tmp_theirs" "$minus_file"
-                                                    git --no-pager diff --no-index --color "$plus_file" "$minus_file" || true
-                                                    while true; do
-                                                        if ! read -r -p "Choose [+] plus, [-] minus, [+-] or [-+], [Enter=skip], [q/quit]: " ans </dev/tty; then
-                                                            rm -f "$tmp_out" "$tmp_ours" "$tmp_theirs" "$plus_file" "$minus_file"; return 1
-                                                        fi
-                                                        case "$ans" in
-                                                            "+") printf '%s\n' "${ours_lines[@]}" >> "$tmp_out"; break ;;
-                                                            "-") printf '%s\n' "${theirs_lines[@]}" >> "$tmp_out"; break ;;
-                                                            "+-") printf '%s\n' "${ours_lines[@]}" >> "$tmp_out"; printf '%s\n' "${theirs_lines[@]}" >> "$tmp_out"; break ;;
-                                                            "-+") printf '%s\n' "${theirs_lines[@]}" >> "$tmp_out"; printf '%s\n' "${ours_lines[@]}" >> "$tmp_out"; break ;;
-                                                            "") printf '%s\n' "${block_lines[@]}" >> "$tmp_out"; break ;;
-                                                            q|Q|quit|QUIT) rm -f "$tmp_out" "$tmp_ours" "$tmp_theirs" "$plus_file" "$minus_file"; return 1 ;;
-                                                        esac
-                                                    done
-                                                    rm -f "$plus_file" "$minus_file"
-                                                    in_conflict=0; side=""; block_lines=(); ours_lines=(); theirs_lines=() ;;
-                                                *) theirs_lines+=("$line") ;;
-                                            esac ;;
-                                    esac
-                                fi
-                            done < "$file"
-                            rm -f "$tmp_ours" "$tmp_theirs"
-                            [[ "$in_conflict" -ne 0 ]] && { rm -f "$tmp_out"; return 1; }
-                            mv "$tmp_out" "$file"
+                            _g_resolve_file_conflicts "$1"
+                        fi
+                        ;;
+                    continue)
+                        local git_dir
+                        git_dir=$(git rev-parse --git-dir 2>/dev/null) || return 1
+                        if [[ -d "$git_dir/rebase-merge" || -d "$git_dir/rebase-apply" ]]; then
+                            git rebase --continue
+                        elif [[ -f "$git_dir/MERGE_HEAD" ]]; then
+                            git commit --no-edit || git merge --continue
+                        elif [[ -f "$git_dir/CHERRY_PICK_HEAD" ]]; then
+                            git cherry-pick --continue
+                        else
+                            echo "No active merge, rebase, or cherry-pick in progress." >&2
+                            return 1
+                        fi
+                        ;;
+                    abort)
+                        local git_dir
+                        git_dir=$(git rev-parse --git-dir 2>/dev/null) || return 1
+                        if [[ -d "$git_dir/rebase-merge" || -d "$git_dir/rebase-apply" ]]; then
+                            git rebase --abort
+                        elif [[ -f "$git_dir/MERGE_HEAD" ]]; then
+                            git merge --abort
+                        elif [[ -f "$git_dir/CHERRY_PICK_HEAD" ]]; then
+                            git cherry-pick --abort
+                        else
+                            echo "No active merge, rebase, or cherry-pick to abort." >&2
+                            return 1
                         fi
                         ;;
                     diff)
-                        local file="$1" tmp_ours tmp_theirs
+                        local file="${1:-}" tmp_ours tmp_theirs
+                        if [[ -z "$file" ]]; then
+                            _g_require_fzf || return 1
+                            file=$(git diff --name-only --diff-filter=U | fzf --prompt="Select conflicted file for vimdiff: " --height=30% --layout=reverse --border)
+                            [[ -z "$file" ]] && return 0
+                        fi
                         tmp_ours=$(mktemp); tmp_theirs=$(mktemp)
                         if ! git show ":2:$file" >"$tmp_ours" 2>/dev/null || ! git show ":3:$file" >"$tmp_theirs" 2>/dev/null; then
                             rm -f "$tmp_ours" "$tmp_theirs"; return 1
@@ -889,13 +1126,19 @@ EOF
                         local base out
                         base=$(git merge-base HEAD "$target_branch" 2>/dev/null) || return 1
                         out=$(git merge-tree "$base" HEAD "$target_branch") || true
-                        if printf '%s\n' "$out" | grep -q '^<<<<<<< '; then echo "Merging WOULD produce conflicts."; else echo "Merging would NOT produce conflicts."; fi
+                        if printf '%s\n' "$out" | grep -q '^<<<<<<< '; then
+                            echo "Merging '$target_branch' WOULD produce conflicts."
+                            return 1
+                        else
+                            echo "Merging '$target_branch' would NOT produce conflicts."
+                            return 0
+                        fi
                         ;;
                 esac
                 ;;
             remote)
                 shift
-                local subcmd="$1"
+                local subcmd="${1:-ls}"
                 shift || true
                 case "$subcmd" in
                     -h|--help) echo "Usage: g remote {new|ls|rm|update}" >&2; return 0 ;;
@@ -923,11 +1166,12 @@ EOF
                     rm)
                         local targets=()
                         if [[ "$#" -eq 0 ]]; then
-                            local remotes=""
-                            while read -r name _; do remotes+="$name"$'\n'; done < <(git remote -v 2>/dev/null)
-                            remotes=$(printf '%s' "$remotes" | sort -u)
+                            _g_require_fzf || return 1
+                            local remotes
+                            remotes=$(git remote 2>/dev/null | sort -u)
                             [[ -z "$remotes" ]] && return 1
-                            local selected selected=$(printf '%s\n' "$remotes" | fzf --multi --prompt="Remotes to delete: " --height=40% --layout=reverse --border)
+                            local selected
+                            selected=$(printf '%s\n' "$remotes" | fzf --multi --prompt="Remotes to delete: " --height=40% --layout=reverse --border)
                             [[ -z "$selected" ]] && return 1
                             while IFS= read -r line; do [[ -n "$line" ]] && targets+=("${line%%$'\t'*}"); done <<< "$selected"
                         else
@@ -953,7 +1197,7 @@ EOF
                         for r in "${uniq_targets[@]}"; do git remote remove "$r"; done
                         ;;
                     update)
-                        local remote_name="$1"
+                        local remote_name="${1:-}"
                         shift || true
                         [[ -z "$remote_name" ]] && return 1
                         local new_name="" new_url=""
@@ -971,23 +1215,41 @@ EOF
                     *) return 1 ;;
                 esac
                 ;;
+            *)
+                __g__.__help__
+                return 1
+                ;;
         esac
-    } 
+    }
+
     __g__.__compl__() {
         local cur prev_word
         cur="${COMP_WORDS[COMP_CWORD]}"
         prev_word="${COMP_WORDS[COMP_CWORD-1]}"
-
-        local top_level_commands="stage history commit branch remote tag conflict git . .. , all info send"
-        local stage_subcommands="info ls add rm undo clean --help"
-        local history_subcommands="session join rename rm --help"
-        local branch_subcommands="new ls rm send rename rebase ff merge sync --help"
+        local top_level_commands="stage commit draft history branch remote tag conflict git . .. , : info sync send"
+        local stage_subcommands="info ls add patch rm undo clean --help"
+        local draft_subcommands="new save use ls show rm --help"
+        local history_subcommands="session fixup join rename rm undo restore --help"
+        local branch_subcommands="new ls rm clean send rename rebase ff merge sync --help"
         local tag_subcommands="new ls rm send edit --help"
-        local conflict_subcommands="ls resolve diff --help"
+        local conflict_subcommands="ls resolve diff continue abort --help"
         local remote_subcommands="new ls rm update --help"
 
+        if [[ "${COMP_WORDS[1]}" == ":" ]]; then
+            if [[ "$prev_word" == "-c" || "$prev_word" == "--context" ]]; then
+                COMPREPLY=( $(compgen -W "$(_g_get_contexts)" -- "${cur}") )
+                return 0
+            else
+                local types=()
+                for t in $(_g_get_types); do types+=("${t}:"); done
+                COMPREPLY=( $(compgen -W "${types[*]} -a --all -c --context" -- "${cur}") )
+                [[ ${#COMPREPLY[@]} -eq 1 && "${COMPREPLY[0]}" == *: ]] && compopt -o nospace 2>/dev/null
+                return 0
+            fi
+        fi
+
         if [[ "${COMP_WORDS[1]}" == "commit" ]]; then
-            local commit_subcommands="new ls diff type context --help"
+            local commit_subcommands="new amend ls show diff type context --help"
             if [[ "${COMP_CWORD}" == 2 ]]; then
                 COMPREPLY=( $(compgen -W "${commit_subcommands}" -- "${cur}") )
                 return 0
@@ -1012,10 +1274,13 @@ EOF
                 else
                     local types=()
                     for t in $(_g_get_types); do types+=("${t}:"); done
-                    COMPREPLY=( $(compgen -W "${types[*]} -c --context" -- "${cur}") )
+                    COMPREPLY=( $(compgen -W "${types[*]} -a --all -c --context" -- "${cur}") )
                     [[ ${#COMPREPLY[@]} -eq 1 && "${COMPREPLY[0]}" == *: ]] && compopt -o nospace 2>/dev/null
                     return 0
                 fi
+            elif [[ "$subcmd" == "amend" ]]; then
+                COMPREPLY=( $(compgen -W "--no-edit -m --message" -- "${cur}") )
+                return 0
             fi
             return 0
         fi
@@ -1025,24 +1290,34 @@ EOF
             2)
                 case "${prev_word}" in
                     stage) COMPREPLY=( $(compgen -W "${stage_subcommands}" -- "${cur}") ) ;;
+                    draft) COMPREPLY=( $(compgen -W "${draft_subcommands}" -- "${cur}") ) ;;
                     history) COMPREPLY=( $(compgen -W "${history_subcommands}" -- "${cur}") ) ;;
-                    branch)
+                    branch|,)
                         local existing_branches
                         existing_branches=$(git branch --format="%(refname:short)" 2>/dev/null)
-                        COMPREPLY=( $(compgen -W "${branch_subcommands} ${existing_branches}" -- "${cur}") )
+                        if [[ "${prev_word}" == "," ]]; then
+                            COMPREPLY=( $(compgen -W "${existing_branches}" -- "${cur}") )
+                        else
+                            COMPREPLY=( $(compgen -W "${branch_subcommands} ${existing_branches}" -- "${cur}") )
+                        fi
                         ;;
                     remote) COMPREPLY=( $(compgen -W "${remote_subcommands}" -- "${cur}") ) ;;
                     tag|tags) COMPREPLY=( $(compgen -W "${tag_subcommands}" -- "${cur}") ) ;;
-                    conflict) COMPREPLY=( $(compgen -W "${conflict_subcommands}" -- "${cur}") ) ;;
+                    conflict)
+                        local existing_branches
+                        existing_branches=$(git branch --format="%(refname:short)" 2>/dev/null)
+                        COMPREPLY=( $(compgen -W "${conflict_subcommands} ${existing_branches}" -- "${cur}") )
+                        ;;
+                    sync) COMPREPLY=( $(compgen -W "-p --push" -- "${cur}") ) ;;
                     .)
                         local unstaged_files
                         unstaged_files=$(_g_unstaged_files_relative)
-                        COMPREPLY=( $(compgen -W "--all ${unstaged_files}" -- "${cur}") )
+                        COMPREPLY=( $(compgen -W "-a --all -p --patch ${unstaged_files}" -- "${cur}") )
                         ;;
                     ..)
                         local staged_files
                         staged_files=$(_g_staged_files_relative)
-                        COMPREPLY=( $(compgen -W "--all ${staged_files}" -- "${cur}") )
+                        COMPREPLY=( $(compgen -W "-a --all ${staged_files}" -- "${cur}") )
                         ;;
                 esac
                 ;;
@@ -1064,7 +1339,7 @@ EOF
                                 mapfile -t filtered < <(_g_filter_candidates_not_used "${staged_files[@]}")
                                 COMPREPLY=( $(compgen -W "${filtered[*]}" -- "${cur}") )
                                 ;;
-                            add)
+                            add|patch)
                                 local unstaged_files filtered
                                 mapfile -t unstaged_files < <(_g_unstaged_files_relative)
                                 mapfile -t filtered < <(_g_filter_candidates_not_used "${unstaged_files[@]}")
@@ -1072,15 +1347,25 @@ EOF
                                 ;;
                         esac
                         ;;
+                    draft)
+                        case "${prev_word}" in
+                            new|save) COMPREPLY=( $(compgen -W "-m --message --tracked-only" -- "${cur}") ) ;;
+                            use|show|rm)
+                                local drafts
+                                drafts=$(git stash list 2>/dev/null | cut -d: -f1)
+                                COMPREPLY=( $(compgen -W "-k --keep -a --all ${drafts}" -- "${cur}") )
+                                ;;
+                        esac
+                        ;;
                     history)
                         case "${prev_word}" in
                             session) COMPREPLY=( $(compgen -W "new ls rm apply" -- "${cur}") ) ;;
-                            join)
+                            join|fixup|fix|rename)
                                 local hashes
                                 hashes=$(git log --pretty=format:'%h' -n 50 2>/dev/null)
-                                COMPREPLY=( $(compgen -W "--message ${hashes}" -- "${cur}") )
+                                COMPREPLY=( $(compgen -W "-m --message ${hashes}" -- "${cur}") )
                                 ;;
-                            rename|rm)
+                            rm)
                                 local hashes
                                 hashes=$(git log --pretty=format:'%h' -n 50 2>/dev/null)
                                 COMPREPLY=( $(compgen -W "${hashes}" -- "${cur}") )
@@ -1117,7 +1402,7 @@ EOF
                             rm|send|edit)
                                 local existing_tags
                                 existing_tags=$(git tag -l 2>/dev/null)
-                                COMPREPLY=( $(compgen -W "${existing_tags}" -- "${cur}") )
+                                COMPREPLY=( $(compgen -W "--all ${existing_tags}" -- "${cur}") )
                                 ;;
                         esac
                         ;;
@@ -1158,15 +1443,15 @@ EOF
                     COMPREPLY=( $(compgen -W "--name --desc --message" -- "${cur}") )
                 elif [[ "${COMP_WORDS[1]}" == "remote" && "${COMP_WORDS[2]}" == "update" ]]; then
                     COMPREPLY=( $(compgen -W "--name --url" -- "${cur}") )
-                elif [[ "$W" == "branch" && "${COMP_WORDS[2]}" == "rename" ]]; then
+                elif [[ "${COMP_WORDS[1]}" == "branch" && "${COMP_WORDS[2]}" == "rename" ]]; then
                     COMPREPLY=( $(compgen -W "--name" -- "${cur}") )
                 fi
                 ;;
             *)
-                if [[ "${COMP_WORDS[1]}" == "history" && "${COMP_WORDS[2]}" == "join" ]]; then
+                if [[ "${COMP_WORDS[1]}" == "history" && ("${COMP_WORDS[2]}" == "join" || "${COMP_WORDS[2]}" == "fixup" || "${COMP_WORDS[2]}" == "fix") ]]; then
                     local hashes
                     hashes=$(git log --pretty=format:'%h' -n 50 2>/dev/null)
-                    COMPREPLY=( $(compgen -W "--message ${hashes}" -- "${cur}") )
+                    COMPREPLY=( $(compgen -W "-m --message ${hashes}" -- "${cur}") )
                 fi
                 ;;
         esac

@@ -1,11 +1,31 @@
 #! /bin/bash
-
 __helper__() {
+    _g_require_fzf() {
+        if ! command -v fzf >/dev/null 2>&1; then
+            echo "error: 'fzf' is required for interactive selection." >&2
+            return 1
+        fi
+    }
+
+    _g_require_clean_tree() {
+        if ! git diff-index --quiet HEAD -- 2>/dev/null; then
+            echo "error: working tree has uncommitted changes. Commit or run 'g draft save' first." >&2
+            return 1
+        fi
+    }
+
+    _g_save_backup() {
+        local branch head_sha
+        branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "HEAD")
+        head_sha=$(git rev-parse --verify HEAD 2>/dev/null) || return 0
+        git update-ref "refs/g-backup/$branch" "$head_sha" 2>/dev/null || true
+    }
+
     _g_get_types() {
         local types
         types=$(git config --global --get-all g.commit.type 2>/dev/null)
         if [[ -z "$types" ]]; then
-            printf "%s\n" feat fix ref ci conf doc
+            printf "%s\n" feat fix ref ci conf doc chore test perf style build
         else
             printf "%s\n" "$types"
         fi
@@ -19,24 +39,32 @@ __helper__() {
         local repo_root file abs rel files=()
         repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || return
         while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
             abs="$repo_root/$file"
-            if command -v realpath >/dev/null 2>&1; then rel=$(realpath --relative-to="$PWD" "$abs" 2>/dev/null || printf '%s' "$file")
-            else rel="$file"; fi
+            if command -v realpath >/dev/null 2>&1; then
+                rel=$(realpath --relative-to="$PWD" "$abs" 2>/dev/null || printf '%s' "$file")
+            else
+                rel="$file"
+            fi
             files+=("$rel")
         done < <({ git diff --name-only; git ls-files --others --exclude-standard; } 2>/dev/null | sort -u)
-        printf '%s\n' "${files[@]}"
+        [[ ${#files[@]} -gt 0 ]] && printf '%s\n' "${files[@]}"
     }
 
     _g_staged_files_relative() {
         local repo_root file abs rel files=()
         repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || return
         while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
             abs="$repo_root/$file"
-            if command -v realpath >/dev/null 2>&1; then rel=$(realpath --relative-to="$PWD" "$abs" 2>/dev/null || printf '%s' "$file")
-            else rel="$file"; fi
+            if command -v realpath >/dev/null 2>&1; then
+                rel=$(realpath --relative-to="$PWD" "$abs" 2>/dev/null || printf '%s' "$file")
+            else
+                rel="$file"
+            fi
             files+=("$rel")
         done < <(git diff --cached --name-only 2>/dev/null)
-        printf '%s\n' "${files[@]}"
+        [[ ${#files[@]} -gt 0 ]] && printf '%s\n' "${files[@]}"
     }
 
     _g_filter_candidates_not_used() {
@@ -48,5 +76,134 @@ __helper__() {
             (( !skip )) && out+=("$c")
         done
         printf '%s\n' "${out[@]}"
+    }
+
+    _g_unstage_files() {
+        if [[ "$#" -eq 0 ]]; then
+            _g_require_fzf || return 1
+            local staged files_to_unstage=()
+            staged=$(_g_staged_files_relative | fzf --multi --prompt="Unstage file(s): " --height=40% --layout=reverse --border --preview="git diff --cached --color=always -- {}")
+            [[ -z "$staged" ]] && return 0
+            readarray -t files_to_unstage <<< "$staged"
+            if git reset HEAD -- "${files_to_unstage[@]}" > /dev/null; then
+                for f in "${files_to_unstage[@]}"; do echo "- $f"; done
+            fi
+        else
+            if git reset HEAD -- "$@" > /dev/null; then
+                for f in "$@"; do echo "- $f"; done
+            fi
+        fi
+    }
+
+    _g_resolve_file_conflicts() {
+        local file="$1"
+        [[ ! -f "$file" ]] && return 1
+        ! grep -q '^<<<<<<< ' "$file" 2>/dev/null && return 0
+
+        local tmp_out tmp_ours tmp_theirs
+        tmp_out=$(mktemp); tmp_ours=$(mktemp); tmp_theirs=$(mktemp)
+        local in_conflict=0 side=""
+        local -a block_lines ours_lines theirs_lines
+
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$in_conflict" -eq 0 ]]; then
+                case "$line" in
+                    "<<<<<<< "*)
+                        in_conflict=1; side="ours"
+                        block_lines=("$line"); ours_lines=(); theirs_lines=()
+                        ;;
+                    *) printf '%s\n' "$line" >> "$tmp_out" ;;
+                esac
+            else
+                case "$side" in
+                    ours)
+                        if [[ "$line" == "|||||||"* ]]; then
+                            block_lines+=("$line"); side="base"
+                        elif [[ "$line" == "=======" ]]; then
+                            block_lines+=("$line"); side="theirs"
+                        else
+                            block_lines+=("$line"); ours_lines+=("$line")
+                        fi
+                        ;;
+                    base)
+                        block_lines+=("$line")
+                        if [[ "$line" == "=======" ]]; then
+                            side="theirs"
+                        fi
+                        ;;
+                    theirs)
+                        block_lines+=("$line")
+                        case "$line" in
+                            ">>>>>>> "*)
+                                : > "$tmp_ours"
+                                : > "$tmp_theirs"
+                                (( ${#ours_lines[@]} > 0 )) && printf '%s\n' "${ours_lines[@]}" > "$tmp_ours"
+                                (( ${#theirs_lines[@]} > 0 )) && printf '%s\n' "${theirs_lines[@]}" > "$tmp_theirs"
+                                local plus_file minus_file
+                                plus_file=$(mktemp "/tmp/ours-XXXX")
+                                minus_file=$(mktemp "/tmp/theirs-XXXX")
+                                cp "$tmp_ours" "$plus_file"
+                                cp "$tmp_theirs" "$minus_file"
+                                echo "=== Conflict in $file ==="
+                                git --no-pager diff --no-index --color "$minus_file" "$plus_file" || true
+                                while true; do
+                                    if ! read -r -p "Choose [+] ours, [-] theirs, [+-] ours+theirs, [-+] theirs+ours, [e] vimdiff, [Enter=skip], [q=quit]: " ans </dev/tty; then
+                                        rm -f "$tmp_out" "$tmp_ours" "$tmp_theirs" "$plus_file" "$minus_file"
+                                        return 1
+                                    fi
+                                    case "$ans" in
+                                        "+")
+                                            (( ${#ours_lines[@]} > 0 )) && printf '%s\n' "${ours_lines[@]}" >> "$tmp_out"
+                                            break
+                                            ;;
+                                        "-")
+                                            (( ${#theirs_lines[@]} > 0 )) && printf '%s\n' "${theirs_lines[@]}" >> "$tmp_out"
+                                            break
+                                            ;;
+                                        "+-")
+                                            (( ${#ours_lines[@]} > 0 )) && printf '%s\n' "${ours_lines[@]}" >> "$tmp_out"
+                                            (( ${#theirs_lines[@]} > 0 )) && printf '%s\n' "${theirs_lines[@]}" >> "$tmp_out"
+                                            break
+                                            ;;
+                                        "-+")
+                                            (( ${#theirs_lines[@]} > 0 )) && printf '%s\n' "${theirs_lines[@]}" >> "$tmp_out"
+                                            (( ${#ours_lines[@]} > 0 )) && printf '%s\n' "${ours_lines[@]}" >> "$tmp_out"
+                                            break
+                                            ;;
+                                        e|E)
+                                            vimdiff "$plus_file" "$minus_file" </dev/tty >/dev/tty
+                                            cat "$plus_file" >> "$tmp_out"
+                                            break
+                                            ;;
+                                        "")
+                                            printf '%s\n' "${block_lines[@]}" >> "$tmp_out"
+                                            break
+                                            ;;
+                                        q|Q|quit|QUIT)
+                                            rm -f "$tmp_out" "$tmp_ours" "$tmp_theirs" "$plus_file" "$minus_file"
+                                            return 1
+                                            ;;
+                                    esac
+                                done
+                                rm -f "$plus_file" "$minus_file"
+                                in_conflict=0; side=""; block_lines=(); ours_lines=(); theirs_lines=()
+                                ;;
+                            *) theirs_lines+=("$line") ;;
+                        esac
+                        ;;
+                esac
+            fi
+        done < "$file"
+
+        rm -f "$tmp_ours" "$tmp_theirs"
+        [[ "$in_conflict" -ne 0 ]] && { rm -f "$tmp_out"; return 1; }
+        mv "$tmp_out" "$file"
+
+        if ! grep -q '^<<<<<<< ' "$file" 2>/dev/null; then
+            git add -- "$file"
+            echo "Resolved and staged '$file'."
+        else
+            echo "Remaining conflicts kept in '$file' (not staged)."
+        fi
     }
 }
